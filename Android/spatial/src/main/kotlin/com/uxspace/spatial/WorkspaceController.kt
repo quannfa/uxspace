@@ -71,6 +71,16 @@ object WorkspaceController {
     @Volatile
     var appTap: ((displayId: Int, x: Int, y: Int) -> Unit)? = null
 
+    /** Most recently raised XR app display; exclusive hardware keyboard is routed here. */
+    @Volatile
+    private var keyboardTargetDisplayIdState: Int? = null
+
+    fun setKeyboardTargetDisplay(displayId: Int?) {
+        keyboardTargetDisplayIdState = displayId
+    }
+
+    fun keyboardTargetDisplayId(): Int? = keyboardTargetDisplayIdState
+
     /**
      * Injects a vertical scroll into a launched app's display at the cursor's content
      * coordinates — [vScroll] is the same sign convention as a mouse wheel (positive →

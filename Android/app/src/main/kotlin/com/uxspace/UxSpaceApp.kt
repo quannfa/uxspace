@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.KeyEvent
 import android.widget.Toast
 import com.uxspace.apps.AppCache
 import com.uxspace.desktop.DesktopPresentation
@@ -48,33 +49,6 @@ private const val RAW_MOUSE_WHEEL_GAIN = 0.08f
 /** Kernel mouse button codes. */
 private const val BTN_LEFT = 272
 private const val BTN_RIGHT = 273
-
-// Kernel KEY_* editing codes for the hardware-keyboard drawer-search path.
-private const val KEY_BACKSPACE = 14
-private const val KEY_ENTER = 28
-private const val KEY_KPENTER = 96
-
-/**
- * Map a kernel KEY_* code to the character it types, for the drawer search box. Covers
- * letters, digits, space and a few name-friendly symbols — enough to search installed
- * apps. Search matching is case-insensitive, so shift is ignored (letters come back
- * lowercase). Returns null for keys with no textual character (arrows, F-keys, …).
- */
-private fun evdevToChar(code: Int): Char? = when (code) {
-    // Letters, in kernel-code order (KEY_Q row, KEY_A row, KEY_Z row).
-    16 -> 'q'; 17 -> 'w'; 18 -> 'e'; 19 -> 'r'; 20 -> 't'
-    21 -> 'y'; 22 -> 'u'; 23 -> 'i'; 24 -> 'o'; 25 -> 'p'
-    30 -> 'a'; 31 -> 's'; 32 -> 'd'; 33 -> 'f'; 34 -> 'g'
-    35 -> 'h'; 36 -> 'j'; 37 -> 'k'; 38 -> 'l'
-    44 -> 'z'; 45 -> 'x'; 46 -> 'c'; 47 -> 'v'; 48 -> 'b'; 49 -> 'n'; 50 -> 'm'
-    // Digits KEY_1..KEY_9, KEY_0.
-    2 -> '1'; 3 -> '2'; 4 -> '3'; 5 -> '4'; 6 -> '5'
-    7 -> '6'; 8 -> '7'; 9 -> '8'; 10 -> '9'; 11 -> '0'
-    57 -> ' '            // KEY_SPACE
-    12 -> '-'            // KEY_MINUS
-    52 -> '.'            // KEY_DOT
-    else -> null
-}
 
 /** Max ms a BTN_LEFT press can stay held before its release is no longer
  *  counted as a click (it was a long-press, intentional discard). */
@@ -308,20 +282,33 @@ class UxSpaceApp : Application() {
             }
         }
 
-        // Hardware-keyboard text (non Ctrl+Alt) forwarded from the shell-uid reader. The
-        // desktop Presentation is non-focusable (launched apps keep Android input focus), so
-        // a USB/BT keyboard's keys never reach the drawer's search box on their own — feed it
-        // here. Launched apps still get their own keys via normal focus, so we only act while
-        // the drawer is open, and reset the typed query at the start of each drawer session.
-        PrivilegedService.keyHandler = { keyCode, pressed, _ ->
-            if (pressed && WorkspaceController.isDrawerOpen) {
-                when (keyCode) {
-                    KEY_BACKSPACE ->
-                        if (drawerQuery.isNotEmpty()) drawerQuery.deleteCharAt(drawerQuery.length - 1)
-                    KEY_ENTER, KEY_KPENTER -> Unit // keep the query; the user taps a result
-                    else -> evdevToChar(keyCode)?.let { drawerQuery.append(it) }
+        // The hardware keyboard is kernel-grabbed by the shell helper, so Android never sees
+        // it directly. UxSpace consumes keys while its drawer owns the interaction; otherwise
+        // reinject the exact DOWN/UP + modifiers into the most recently raised XR app display.
+        PrivilegedService.keyHandler = { keyCode, action, metaState, repeatCount ->
+            if (WorkspaceController.isDrawerOpen) {
+                if (action == KeyEvent.ACTION_DOWN) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DEL -> if (drawerQuery.isNotEmpty()) {
+                            drawerQuery.deleteCharAt(drawerQuery.length - 1)
+                        }
+                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Unit
+                        else -> {
+                            val event = KeyEvent(0L, 0L, action, keyCode, repeatCount, metaState)
+                            val unicode = event.unicodeChar
+                            if (unicode > 0 && !Character.isISOControl(unicode)) {
+                                drawerQuery.append(unicode.toChar())
+                            }
+                        }
+                    }
+                    WorkspaceController.setDrawerSearchQuery(drawerQuery.toString())
                 }
-                WorkspaceController.setDrawerSearchQuery(drawerQuery.toString())
+            } else {
+                WorkspaceController.keyboardTargetDisplayId()?.let { displayId ->
+                    PrivilegedService.injectKeyEvent(
+                        displayId, keyCode, action, metaState, repeatCount,
+                    )
+                }
             }
         }
         WorkspaceController.addDrawerStateListener { open, _ -> if (open) drawerQuery.setLength(0) }

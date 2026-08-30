@@ -851,6 +851,7 @@ class WorkspaceRenderer(
         currentScreenApps.clear()
         runningWindows.forEach { it.release() }
         runningWindows.clear()
+        WorkspaceController.setKeyboardTargetDisplay(null)
         pkgs.forEach { closeAndNotify(it) }
         slotsWithWindow.forEach { notifyWindowBoundsForSlot(it) }
     }
@@ -869,6 +870,7 @@ class WorkspaceRenderer(
         extraScreens.clear()
         runningWindows.forEach { it.release() }
         runningWindows.clear()
+        WorkspaceController.setKeyboardTargetDisplay(null)
         currentScreenApps.clear()
         if (ghostTextureId != 0) {
             val arr = intArrayOf(ghostTextureId)
@@ -1605,6 +1607,7 @@ class WorkspaceRenderer(
         val displayId = window.displayId
         if (displayId != null) {
             WorkspaceController.registerUxSpaceDisplay(displayId)
+            WorkspaceController.setKeyboardTargetDisplay(displayId)
             Log.i(
                 "UxSpace/Launch",
                 "6) registered window display=$displayId pkg=${window.packageName}",
@@ -2061,6 +2064,11 @@ class WorkspaceRenderer(
                 val slotIdx = window.slotIdx
                 runningWindows.remove(window)
                 window.release()
+                if (WorkspaceController.keyboardTargetDisplayId() == window.displayId) {
+                    WorkspaceController.setKeyboardTargetDisplay(
+                        runningWindows.lastOrNull { !it.minimized }?.displayId,
+                    )
+                }
                 notifyWindowBoundsForSlot(slotIdx)
             }
             closeAndNotify(packageName)
@@ -2945,6 +2953,7 @@ class WorkspaceRenderer(
      * follows the new top window. No-op if [window] is already top.
      */
     private fun bringWindowToFront(window: AppWindow) {
+        WorkspaceController.setKeyboardTargetDisplay(window.displayId)
         if (runningWindows.lastOrNull { it.slotIdx == window.slotIdx } === window) return
         runningWindows.remove(window)
         runningWindows.add(window)

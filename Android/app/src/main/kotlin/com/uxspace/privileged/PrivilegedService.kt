@@ -329,10 +329,10 @@ object PrivilegedService {
             // them here and the app dispatches workspace clicks ourselves.
             mainHandler.post { mouseButtonHandler?.invoke(code, pressed) }
         }
-        override fun onKey(keyCode: Int, pressed: Boolean, shift: Boolean) {
-            // Hardware-keyboard text (non-hotkey) — the app routes it to the drawer search
-            // box when the drawer is open. keyCode is the kernel KEY_* code.
-            mainHandler.post { keyHandler?.invoke(keyCode, pressed, shift) }
+        override fun onKey(keyCode: Int, action: Int, metaState: Int, repeatCount: Int) {
+            // The shell helper owns the physical keyboard via EVIOCGRAB. Route the complete
+            // transition back to app policy: UxSpace UI first, otherwise the focused XR app.
+            mainHandler.post { keyHandler?.invoke(keyCode, action, metaState, repeatCount) }
         }
         override fun onZoom(scale: Float) {
             // Two-finger touchpad pinch — driven into the workspace zoom.
@@ -349,7 +349,7 @@ object PrivilegedService {
      * kernel KEY_* code, [pressed] true on press/autorepeat, [shift] the shift-held state.
      */
     @Volatile
-    var keyHandler: ((keyCode: Int, pressed: Boolean, shift: Boolean) -> Unit)? = null
+    var keyHandler: ((keyCode: Int, action: Int, metaState: Int, repeatCount: Int) -> Unit)? = null
 
     /**
      * App-level handler for raw evdev mouse motion (REL_X, REL_Y, REL_WHEEL batched
@@ -490,6 +490,12 @@ object PrivilegedService {
     }
 
     fun key(displayId: Int, keyCode: Int) = onWorker { service?.key(displayId, keyCode) }
+
+    fun injectKeyEvent(
+        displayId: Int, keyCode: Int, action: Int, metaState: Int, repeatCount: Int,
+    ) = onWorker {
+        service?.injectKeyEvent(displayId, keyCode, action, metaState, repeatCount)
+    }
 
     fun text(displayId: Int, value: String) = onWorker { service?.text(displayId, value) }
 

@@ -89,4 +89,7 @@ interface IPrivilegedService {
      * Idempotent — silent no-op when no VITURE device is present.
      */
     void rescanGlassesUsb() = 15;
+
+    /** Inject one hardware-style KeyEvent frame into a specific XR display. */
+    void injectKeyEvent(int displayId, int keyCode, int action, int metaState, int repeatCount) = 16;
 }

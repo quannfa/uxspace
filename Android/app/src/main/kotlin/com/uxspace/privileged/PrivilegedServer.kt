@@ -15,11 +15,14 @@ import android.os.RemoteException
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
@@ -47,6 +50,9 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
 
     /** Trusted virtual displays created for the workspace, keyed by display id. */
     private val virtualDisplays = HashMap<Int, VirtualDisplay>()
+
+    /** downTime per (display,key) for streamed hardware-style keyboard injection. */
+    private val injectedKeyDownTimes = ConcurrentHashMap<Long, Long>()
 
     /** Shizuku instantiates the user service with this constructor when a Context is available. */
     @Suppress("unused")
@@ -292,6 +298,47 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
 
     override fun key(displayId: Int, keyCode: Int) {
         run("input", "-d", displayId.toString(), "keyevent", keyCode.toString())
+    }
+
+    override fun injectKeyEvent(
+        displayId: Int,
+        keyCode: Int,
+        action: Int,
+        metaState: Int,
+        repeatCount: Int,
+    ) {
+        try {
+            val injector = obtainInjector() ?: run {
+                Log.e(TAG, "key inject: InputManager unavailable")
+                return
+            }
+            val now = SystemClock.uptimeMillis()
+            val mapKey = (displayId.toLong() shl 32) or (keyCode.toLong() and 0xffffffffL)
+            val downAt = when (action) {
+                KeyEvent.ACTION_DOWN -> injectedKeyDownTimes.computeIfAbsent(mapKey) { now }
+                KeyEvent.ACTION_UP -> injectedKeyDownTimes.remove(mapKey) ?: now
+                else -> return
+            }
+            val event = KeyEvent(
+                downAt, now, action, keyCode, repeatCount.coerceAtLeast(0), metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_FROM_SYSTEM,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+            event.source = InputDevice.SOURCE_KEYBOARD
+            val setOk = runCatching {
+                event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                    .invoke(event, displayId)
+            }.isSuccess
+            if (!setOk) Log.w(TAG, "key inject: could not set displayId=$displayId")
+            val injectMethod = injector.javaClass.getMethod(
+                "injectInputEvent",
+                android.view.InputEvent::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            injectMethod.invoke(injector, event, 0) // ASYNC
+        } catch (t: Throwable) {
+            Log.e(TAG, "key inject failed display=$displayId code=$keyCode action=$action", t)
+        }
     }
 
     override fun text(displayId: Int, value: String) {
@@ -646,8 +693,9 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
     // MainActivity runs with FLAG_NOT_FOCUSABLE so it never sees physical key events. The
     // shell uid we run as can read `/dev/input/event*` directly (same path `adb getevent`
     // uses), which gives us every keyboard regardless of focused window or display. We
-    // read passively — the OS still delivers the same events to whatever window has
-    // focus, so this is a spy, not an interceptor.
+    // own physical keyboard/mouse/touchpad nodes with EVIOCGRAB while the monitor is active.
+    // system_server therefore never receives those HID events; UxSpace becomes the exclusive
+    // input owner and explicitly reinjects keyboard events into the chosen XR display.
     //
     // We track Ctrl + Alt held state and fire a [PrivilegedHotkeys] code to the
     // registered app-side listener on each ACTION_DOWN of a target key. Hot-plug
@@ -685,7 +733,10 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
         private val ctrlHeld = AtomicBoolean(false)
         private val altHeld = AtomicBoolean(false)
         private val shiftHeld = AtomicBoolean(false)
+        private val metaHeld = AtomicBoolean(false)
+        private val capsLocked = AtomicBoolean(false)
         private val modsHeld = AtomicBoolean(false)
+        private val suppressedHotkeyKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
         private var fileObserver: FileObserver? = null
 
         /** eventN → capability-based device class, from [classifyInputDevices]. */
@@ -766,8 +817,10 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
             // via getevent), so a pointer can be grabbed right here at open time — no need to
             // wait for the motion probe. MOUSE = relative axes; TOUCHPAD = absolute axes,
             // converted to relative deltas in the reader. Unclassified (OTHER) nodes fall back
-            // to the strategy-gated probe below. Keyboards are never grabbed (hotkeys only).
-            if (cls == InputClass.MOUSE || cls == InputClass.TOUCHPAD) {
+            // to the strategy-gated probe below. Real alphabetic keyboards are also grabbed:
+            // in the GS WEAR fork physical keyboards are XR-only devices and must never type
+            // into the phone's focused window.
+            if (cls == InputClass.MOUSE || cls == InputClass.TOUCHPAD || cls == InputClass.KEYBOARD) {
                 grabExclusive(fis, dev.name)
             } else if (MOUSE_GRAB_STRATEGY == MouseGrabStrategy.SYSFS && isMouseDevice(dev.name)) {
                 grabExclusive(fis, dev.name)
@@ -1135,7 +1188,7 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
             // deltas the workspace cursor consumes ("non-direct" input, per the kernel docs).
             val abs = if (cls == InputClass.TOUCHPAD) AbsToRelative() else null
             // MOTION probe is only a fallback for nodes we couldn't classify (OTHER). Classified
-            // mice/touchpads were already grabbed at open; keyboards must never be grabbed.
+            // mice/touchpads/keyboards were already grabbed at open.
             val pointerProbe =
                 if (cls == InputClass.OTHER && MOUSE_GRAB_STRATEGY == MouseGrabStrategy.MOTION) {
                     MotionMouseDetector()
@@ -1269,52 +1322,119 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
                 }
                 return
             }
+
+            // From here down this is a keyboard key. Track modifiers first so the forwarded
+            // KeyEvent carries the same meta state Android would have produced from EventHub.
             when (code) {
-                KEY_LEFTCTRL, KEY_RIGHTCTRL -> {
-                    ctrlHeld.set(value != 0)
-                    updateModifiersHeld()
-                }
-                KEY_LEFTALT, KEY_RIGHTALT -> {
-                    altHeld.set(value != 0)
-                    updateModifiersHeld()
-                }
+                KEY_LEFTCTRL, KEY_RIGHTCTRL -> ctrlHeld.set(value != 0)
+                KEY_LEFTALT, KEY_RIGHTALT -> altHeld.set(value != 0)
                 KEY_LEFTSHIFT, KEY_RIGHTSHIFT -> shiftHeld.set(value != 0)
-                else -> {
-                    if (ctrlHeld.get() && altHeld.get()) {
-                        // Ctrl+Alt+key is a hotkey combo. value: 0 = up, 1 = down,
-                        // 2 = autorepeat — only fire on the initial press so a held key
-                        // doesn't spam zoom steps.
-                        if (value != 1) return
-                        val hk = when (code) {
-                            KEY_A -> PrivilegedHotkeys.HK_CYCLE_LAYOUT
-                            KEY_Z -> PrivilegedHotkeys.HK_CYCLE_SCREEN_BAND
-                            KEY_X -> PrivilegedHotkeys.HK_TOGGLE_VIEW_MODE
-                            KEY_R -> PrivilegedHotkeys.HK_SDK_RECENTER
-                            KEY_C -> PrivilegedHotkeys.HK_ANCHOR_POSE
-                            KEY_EQUAL, KEY_KPPLUS -> PrivilegedHotkeys.HK_ZOOM_IN
-                            KEY_MINUS, KEY_KPMINUS -> PrivilegedHotkeys.HK_ZOOM_OUT
-                            else -> return
-                        }
-                        try {
-                            listener.onHotkey(hk)
-                        } catch (_: RemoteException) {
-                            // App side died — stop the whole monitor so we don't keep
-                            // racing against a dead Binder.
-                            stop()
-                        }
-                    } else {
-                        // Plain typing (no Ctrl+Alt). Forward down + autorepeat as pressed,
-                        // up as release, so the app can drive the drawer search box — the one
-                        // text field no Android window can focus for a hardware keyboard.
-                        if (value != 0 && value != 1 && value != 2) return
-                        try {
-                            listener.onKey(code, value != 0, shiftHeld.get())
-                        } catch (_: RemoteException) {
-                            stop()
-                        }
-                    }
+                KEY_LEFTMETA, KEY_RIGHTMETA -> metaHeld.set(value != 0)
+                KEY_CAPSLOCK -> if (value == 1) capsLocked.set(!capsLocked.get())
+            }
+            if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL ||
+                code == KEY_LEFTALT || code == KEY_RIGHTALT
+            ) {
+                updateModifiersHeld()
+            }
+
+            // Ctrl+Alt+<reserved> remains UxSpace's global command plane. Suppress only the
+            // command key itself; Ctrl/Alt transitions are still delivered to the XR app,
+            // which sees an otherwise harmless modifier press/release around the shortcut.
+            if (ctrlHeld.get() && altHeld.get() && value == 1) {
+                val hk = when (code) {
+                    KEY_A -> PrivilegedHotkeys.HK_CYCLE_LAYOUT
+                    KEY_Z -> PrivilegedHotkeys.HK_CYCLE_SCREEN_BAND
+                    KEY_X -> PrivilegedHotkeys.HK_TOGGLE_VIEW_MODE
+                    KEY_R -> PrivilegedHotkeys.HK_SDK_RECENTER
+                    KEY_C -> PrivilegedHotkeys.HK_ANCHOR_POSE
+                    KEY_EQUAL, KEY_KPPLUS -> PrivilegedHotkeys.HK_ZOOM_IN
+                    KEY_MINUS, KEY_KPMINUS -> PrivilegedHotkeys.HK_ZOOM_OUT
+                    else -> null
+                }
+                if (hk != null) {
+                    suppressedHotkeyKeys.add(code)
+                    try { listener.onHotkey(hk) } catch (_: RemoteException) { stop() }
+                    return
                 }
             }
+            if (code in suppressedHotkeyKeys) {
+                if (value == 0) suppressedHotkeyKeys.remove(code)
+                return
+            }
+
+            val androidCode = linuxToAndroidKeyCode(code)
+            if (androidCode == KeyEvent.KEYCODE_UNKNOWN) return
+            val action = if (value == 0) KeyEvent.ACTION_UP else KeyEvent.ACTION_DOWN
+            val repeatCount = if (value == 2) 1 else 0
+            var meta = 0
+            if (shiftHeld.get()) meta = meta or KeyEvent.META_SHIFT_ON
+            if (ctrlHeld.get()) meta = meta or KeyEvent.META_CTRL_ON
+            if (altHeld.get()) meta = meta or KeyEvent.META_ALT_ON
+            if (metaHeld.get()) meta = meta or KeyEvent.META_META_ON
+            if (capsLocked.get()) meta = meta or KeyEvent.META_CAPS_LOCK_ON
+            try {
+                listener.onKey(androidCode, action, meta, repeatCount)
+            } catch (_: RemoteException) {
+                stop()
+            }
+        }
+
+        /** Standard Linux evdev KEY_* → Android KeyEvent mapping for HID keyboards. */
+        private fun linuxToAndroidKeyCode(code: Int): Int = when (code) {
+            1 -> KeyEvent.KEYCODE_ESCAPE
+            2 -> KeyEvent.KEYCODE_1; 3 -> KeyEvent.KEYCODE_2; 4 -> KeyEvent.KEYCODE_3
+            5 -> KeyEvent.KEYCODE_4; 6 -> KeyEvent.KEYCODE_5; 7 -> KeyEvent.KEYCODE_6
+            8 -> KeyEvent.KEYCODE_7; 9 -> KeyEvent.KEYCODE_8; 10 -> KeyEvent.KEYCODE_9
+            11 -> KeyEvent.KEYCODE_0; 12 -> KeyEvent.KEYCODE_MINUS; 13 -> KeyEvent.KEYCODE_EQUALS
+            14 -> KeyEvent.KEYCODE_DEL; 15 -> KeyEvent.KEYCODE_TAB
+            16 -> KeyEvent.KEYCODE_Q; 17 -> KeyEvent.KEYCODE_W; 18 -> KeyEvent.KEYCODE_E
+            19 -> KeyEvent.KEYCODE_R; 20 -> KeyEvent.KEYCODE_T; 21 -> KeyEvent.KEYCODE_Y
+            22 -> KeyEvent.KEYCODE_U; 23 -> KeyEvent.KEYCODE_I; 24 -> KeyEvent.KEYCODE_O
+            25 -> KeyEvent.KEYCODE_P; 26 -> KeyEvent.KEYCODE_LEFT_BRACKET
+            27 -> KeyEvent.KEYCODE_RIGHT_BRACKET; 28 -> KeyEvent.KEYCODE_ENTER
+            29 -> KeyEvent.KEYCODE_CTRL_LEFT
+            30 -> KeyEvent.KEYCODE_A; 31 -> KeyEvent.KEYCODE_S; 32 -> KeyEvent.KEYCODE_D
+            33 -> KeyEvent.KEYCODE_F; 34 -> KeyEvent.KEYCODE_G; 35 -> KeyEvent.KEYCODE_H
+            36 -> KeyEvent.KEYCODE_J; 37 -> KeyEvent.KEYCODE_K; 38 -> KeyEvent.KEYCODE_L
+            39 -> KeyEvent.KEYCODE_SEMICOLON; 40 -> KeyEvent.KEYCODE_APOSTROPHE
+            41 -> KeyEvent.KEYCODE_GRAVE; 42 -> KeyEvent.KEYCODE_SHIFT_LEFT
+            43 -> KeyEvent.KEYCODE_BACKSLASH
+            44 -> KeyEvent.KEYCODE_Z; 45 -> KeyEvent.KEYCODE_X; 46 -> KeyEvent.KEYCODE_C
+            47 -> KeyEvent.KEYCODE_V; 48 -> KeyEvent.KEYCODE_B; 49 -> KeyEvent.KEYCODE_N
+            50 -> KeyEvent.KEYCODE_M; 51 -> KeyEvent.KEYCODE_COMMA; 52 -> KeyEvent.KEYCODE_PERIOD
+            53 -> KeyEvent.KEYCODE_SLASH; 54 -> KeyEvent.KEYCODE_SHIFT_RIGHT
+            55 -> KeyEvent.KEYCODE_NUMPAD_MULTIPLY; 56 -> KeyEvent.KEYCODE_ALT_LEFT
+            57 -> KeyEvent.KEYCODE_SPACE; 58 -> KeyEvent.KEYCODE_CAPS_LOCK
+            59 -> KeyEvent.KEYCODE_F1; 60 -> KeyEvent.KEYCODE_F2; 61 -> KeyEvent.KEYCODE_F3
+            62 -> KeyEvent.KEYCODE_F4; 63 -> KeyEvent.KEYCODE_F5; 64 -> KeyEvent.KEYCODE_F6
+            65 -> KeyEvent.KEYCODE_F7; 66 -> KeyEvent.KEYCODE_F8; 67 -> KeyEvent.KEYCODE_F9
+            68 -> KeyEvent.KEYCODE_F10; 69 -> KeyEvent.KEYCODE_NUM_LOCK
+            70 -> KeyEvent.KEYCODE_SCROLL_LOCK
+            71 -> KeyEvent.KEYCODE_NUMPAD_7; 72 -> KeyEvent.KEYCODE_NUMPAD_8
+            73 -> KeyEvent.KEYCODE_NUMPAD_9; 74 -> KeyEvent.KEYCODE_NUMPAD_SUBTRACT
+            75 -> KeyEvent.KEYCODE_NUMPAD_4; 76 -> KeyEvent.KEYCODE_NUMPAD_5
+            77 -> KeyEvent.KEYCODE_NUMPAD_6; 78 -> KeyEvent.KEYCODE_NUMPAD_ADD
+            79 -> KeyEvent.KEYCODE_NUMPAD_1; 80 -> KeyEvent.KEYCODE_NUMPAD_2
+            81 -> KeyEvent.KEYCODE_NUMPAD_3; 82 -> KeyEvent.KEYCODE_NUMPAD_0
+            83 -> KeyEvent.KEYCODE_NUMPAD_DOT
+            87 -> KeyEvent.KEYCODE_F11; 88 -> KeyEvent.KEYCODE_F12
+            96 -> KeyEvent.KEYCODE_NUMPAD_ENTER; 97 -> KeyEvent.KEYCODE_CTRL_RIGHT
+            98 -> KeyEvent.KEYCODE_NUMPAD_DIVIDE; 99 -> KeyEvent.KEYCODE_SYSRQ
+            100 -> KeyEvent.KEYCODE_ALT_RIGHT
+            102 -> KeyEvent.KEYCODE_MOVE_HOME; 103 -> KeyEvent.KEYCODE_DPAD_UP
+            104 -> KeyEvent.KEYCODE_PAGE_UP; 105 -> KeyEvent.KEYCODE_DPAD_LEFT
+            106 -> KeyEvent.KEYCODE_DPAD_RIGHT; 107 -> KeyEvent.KEYCODE_MOVE_END
+            108 -> KeyEvent.KEYCODE_DPAD_DOWN; 109 -> KeyEvent.KEYCODE_PAGE_DOWN
+            110 -> KeyEvent.KEYCODE_INSERT; 111 -> KeyEvent.KEYCODE_FORWARD_DEL
+            113 -> KeyEvent.KEYCODE_VOLUME_MUTE; 114 -> KeyEvent.KEYCODE_VOLUME_DOWN
+            115 -> KeyEvent.KEYCODE_VOLUME_UP; 119 -> KeyEvent.KEYCODE_BREAK
+            125 -> KeyEvent.KEYCODE_META_LEFT; 126 -> KeyEvent.KEYCODE_META_RIGHT
+            127 -> KeyEvent.KEYCODE_FUNCTION; 139 -> KeyEvent.KEYCODE_MENU
+            158 -> KeyEvent.KEYCODE_BACK; 159 -> KeyEvent.KEYCODE_FORWARD
+            163 -> KeyEvent.KEYCODE_MEDIA_NEXT; 164 -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            165 -> KeyEvent.KEYCODE_MEDIA_PREVIOUS; 166 -> KeyEvent.KEYCODE_MEDIA_STOP
+            else -> KeyEvent.KEYCODE_UNKNOWN
         }
 
         companion object {
@@ -1393,10 +1513,13 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
             private const val KEY_LEFTSHIFT = 42
             private const val KEY_RIGHTSHIFT = 54
             private const val KEY_LEFTALT = 56
+            private const val KEY_CAPSLOCK = 58
             private const val KEY_KPMINUS = 74
             private const val KEY_KPPLUS = 78
             private const val KEY_RIGHTCTRL = 97
             private const val KEY_RIGHTALT = 100
+            private const val KEY_LEFTMETA = 125
+            private const val KEY_RIGHTMETA = 126
 
             private fun u16le(b: ByteArray, off: Int): Int =
                 (b[off].toInt() and 0xff) or ((b[off + 1].toInt() and 0xff) shl 8)
