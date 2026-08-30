@@ -29,6 +29,18 @@ object GlassesDisplay {
      */
     private const val UXSPACE_SCREEN_PREFIX = "uxspace-"
 
+    /**
+     * Full-SBS displays used by GS WEAR-class binocular glasses expose one ~3840x1080
+     * Android display whose left and right 1920x1080 halves are the two optical eyes.
+     * Keep the test intentionally dimension-based so the output backend is not vendor-locked.
+     * This matches XRDisplay V10's hardware-proven detection rule.
+     */
+    fun isFullSbs(display: Display): Boolean {
+        val mode = display.mode ?: return false
+        return mode.physicalWidth >= 3600 &&
+            mode.physicalHeight in 1000..1300
+    }
+
     /** The glasses' display, or `null` when they are not connected. */
     fun find(context: Context): Display? {
         val displayManager =

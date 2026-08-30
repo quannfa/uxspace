@@ -3,6 +3,11 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
+// The upstream repository cannot redistribute VITURE's proprietary libglasses.so.
+// Build the JNI bridge only when that SDK binary is present locally. GS WEAR and other
+// display-only glasses do not need it; they run the workspace in PINNED mode instead.
+val vitureSdkPresent = file("src/main/jniLibs/arm64-v8a/libglasses.so").isFile
+
 android {
     namespace = "com.uxspace.glasses"
     compileSdk = 36
@@ -11,13 +16,15 @@ android {
     defaultConfig {
         minSdk = 26
 
-        // The VITURE SDK ships arm64 binaries; this phone is arm64.
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
-        externalNativeBuild {
-            cmake {
-                cppFlags += "-std=c++17"
+        if (vitureSdkPresent) {
+            // The VITURE SDK ships arm64 binaries; this phone is arm64.
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+            externalNativeBuild {
+                cmake {
+                    cppFlags += "-std=c++17"
+                }
             }
         }
     }
@@ -27,12 +34,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    // Builds libglasses_bridge.so — the JNI bridge to the native VITURE SDK.
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "4.1.2"
+    if (vitureSdkPresent) {
+        // Builds libglasses_bridge.so — the JNI bridge to the native VITURE SDK.
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "4.1.2"
+            }
         }
+    } else {
+        logger.lifecycle("VITURE libglasses.so not present: building display-only glasses module")
     }
 }
 

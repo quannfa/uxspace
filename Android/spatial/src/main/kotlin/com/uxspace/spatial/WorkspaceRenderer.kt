@@ -45,6 +45,7 @@ import kotlin.math.abs
 class WorkspaceRenderer(
     private val context: Context,
     private val mainHandler: Handler,
+    private val stereoOutputEnabled: Boolean = false,
 ) : GLSurfaceView.Renderer {
 
     private val appContext: Context = context.applicationContext
@@ -137,6 +138,24 @@ class WorkspaceRenderer(
     private var screenUMvp = 0
     private var screenUTexMatrix = 0
     private var screenUTexture = 0
+
+    // Final Full-SBS compositor. The workspace is rendered once into a single-eye
+    // 1920x1080-ish FBO, then this 2D pass copies the exact same frame to both eyes.
+    private var stereoProgram = 0
+    private var stereoAPosition = 0
+    private var stereoATexCoord = 0
+    private var stereoUTexture = 0
+    private var stereoFbo = 0
+    private var stereoColorTexture = 0
+    private var outputSurfaceWidth = 0
+    private var outputSurfaceHeight = 0
+    private lateinit var stereoQuad: FloatBuffer
+    @Volatile private var leftEyeScale = 1f
+    @Volatile private var leftEyeX = 0f
+    @Volatile private var leftEyeY = 0f
+    @Volatile private var rightEyeScale = 1f
+    @Volatile private var rightEyeX = 0f
+    @Volatile private var rightEyeY = 0f
 
     private var cursorProgram = 0
     private var cursorAPosition = 0
@@ -872,6 +891,7 @@ class WorkspaceRenderer(
         capturePboW = 0
         capturePboH = 0
         captureReadbackPending = false
+        if (stereoOutputEnabled) releaseStereoTarget()
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -886,6 +906,16 @@ class WorkspaceRenderer(
         screenUMvp = GLES20.glGetUniformLocation(screenProgram, "uMvp")
         screenUTexMatrix = GLES20.glGetUniformLocation(screenProgram, "uTexMatrix")
         screenUTexture = GLES20.glGetUniformLocation(screenProgram, "uTexture")
+
+        if (stereoOutputEnabled) {
+            stereoProgram = buildProgram(STEREO_VERTEX_SHADER, STEREO_FRAGMENT_SHADER)
+            stereoAPosition = GLES20.glGetAttribLocation(stereoProgram, "aPosition")
+            stereoATexCoord = GLES20.glGetAttribLocation(stereoProgram, "aTexCoord")
+            stereoUTexture = GLES20.glGetUniformLocation(stereoProgram, "uTexture")
+            stereoQuad = ByteBuffer.allocateDirect(16 * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+        }
 
         cursorProgram = buildProgram(CURSOR_VERTEX_SHADER, CURSOR_FRAGMENT_SHADER)
         cursorAPosition = GLES20.glGetAttribLocation(cursorProgram, "aPosition")
@@ -922,9 +952,19 @@ class WorkspaceRenderer(
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        surfaceWidth = width
+        outputSurfaceWidth = width
+        outputSurfaceHeight = height
+        surfaceWidth = if (stereoOutputEnabled) (width / 2).coerceAtLeast(1) else width
         surfaceHeight = height
+        if (stereoOutputEnabled) recreateStereoTarget(surfaceWidth, surfaceHeight)
+        bindSceneTarget()
         applyBand()
+        if (stereoOutputEnabled) GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        Log.i(
+            TAG,
+            "surface changed physical=${width}x$height logical=${surfaceWidth}x$surfaceHeight " +
+                "fullSbs=$stereoOutputEnabled",
+        )
     }
 
     /**
@@ -936,6 +976,16 @@ class WorkspaceRenderer(
     fun setScreenBand(fraction: Float) {
         screenBand = fraction.coerceIn(MIN_SCREEN_BAND, MAX_SCREEN_BAND)
         bandDirty = true
+    }
+
+    /** Final per-eye transform applied only by the Full-SBS output compositor. */
+    fun setStereoCalibration(calibration: WorkspaceController.StereoCalibration) {
+        leftEyeScale = calibration.leftScale.coerceIn(0.5f, 1.5f)
+        leftEyeX = calibration.leftX.coerceIn(-400f, 400f)
+        leftEyeY = calibration.leftY.coerceIn(-400f, 400f)
+        rightEyeScale = calibration.rightScale.coerceIn(0.5f, 1.5f)
+        rightEyeX = calibration.rightX.coerceIn(-400f, 400f)
+        rightEyeY = calibration.rightY.coerceIn(-400f, 400f)
     }
 
     /**
@@ -980,12 +1030,15 @@ class WorkspaceRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        if (bandDirty) applyBand()
+        if (surfaceWidth == 0 || surfaceHeight == 0) return
+        bindSceneTarget()
+        // Stereo compositing changes the viewport to each eye at the end of every frame,
+        // so restore the logical single-eye render band before drawing the next scene.
+        if (stereoOutputEnabled || bandDirty) applyBand()
         drainGlTasks()
         drainPendingApps()
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        if (surfaceWidth == 0 || surfaceHeight == 0) return
 
         buildView(viewMatrix)
         Matrix.multiplyMM(viewProjection, 0, projection, 0, viewMatrix, 0)
@@ -1175,6 +1228,119 @@ class WorkspaceRenderer(
                 issueCaptureReadback(snapshot = false)
             }
         }
+
+        if (stereoOutputEnabled) compositeStereoOutput()
+    }
+
+    /** Bind either the default framebuffer or the single-eye off-screen stereo target. */
+    private fun bindSceneTarget() {
+        GLES20.glBindFramebuffer(
+            GLES20.GL_FRAMEBUFFER,
+            if (stereoOutputEnabled) stereoFbo else 0,
+        )
+    }
+
+    /** Recreate the single-eye render target used by the Full-SBS compositor. GL thread only. */
+    private fun recreateStereoTarget(width: Int, height: Int) {
+        releaseStereoTarget()
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        stereoColorTexture = textures[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stereoColorTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
+        )
+
+        val fbos = IntArray(1)
+        GLES20.glGenFramebuffers(1, fbos, 0)
+        stereoFbo = fbos[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, stereoFbo)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, stereoColorTexture, 0,
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.e(TAG, "Full-SBS framebuffer incomplete: 0x${Integer.toHexString(status)}")
+            releaseStereoTarget()
+        } else {
+            Log.i(TAG, "Full-SBS single-source target ready ${width}x$height fbo=$stereoFbo")
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun releaseStereoTarget() {
+        if (stereoFbo != 0) {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(stereoFbo), 0)
+            stereoFbo = 0
+        }
+        if (stereoColorTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(stereoColorTexture), 0)
+            stereoColorTexture = 0
+        }
+    }
+
+    /** Copy the exact same completed workspace frame into both optical eye viewports. */
+    private fun compositeStereoOutput() {
+        if (stereoFbo == 0 || stereoColorTexture == 0 || stereoProgram == 0) return
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, outputSurfaceWidth.coerceAtLeast(1), outputSurfaceHeight.coerceAtLeast(1))
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUseProgram(stereoProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stereoColorTexture)
+        GLES20.glUniform1i(stereoUTexture, 0)
+
+        val eyeW = (outputSurfaceWidth / 2).coerceAtLeast(1)
+        val eyeH = outputSurfaceHeight.coerceAtLeast(1)
+        drawStereoEye(0, eyeW, eyeH, leftEyeScale, leftEyeX, leftEyeY)
+        drawStereoEye(eyeW, eyeW, eyeH, rightEyeScale, rightEyeX, rightEyeY)
+        GLES20.glDisableVertexAttribArray(stereoAPosition)
+        GLES20.glDisableVertexAttribArray(stereoATexCoord)
+        // The compositor clears the physical SBS panel to pure black; restore the workspace
+        // scene clear colour for the next off-screen frame.
+        GLES20.glClearColor(0.03f, 0.04f, 0.06f, 1f)
+    }
+
+    /** V10-compatible per-eye scale/X/Y transform on the final single-source frame. */
+    private fun drawStereoEye(
+        viewportX: Int, eyeW: Int, eyeH: Int, scale: Float, xPx: Float, yPx: Float,
+    ) {
+        GLES20.glViewport(viewportX, 0, eyeW, eyeH)
+        val s = scale.coerceIn(0.5f, 1.5f)
+        val cx = 2f * xPx / eyeW
+        val cy = -2f * yPx / eyeH
+        val left = cx - s
+        val right = cx + s
+        val bottom = cy - s
+        val top = cy + s
+        val verts = floatArrayOf(
+            left, bottom, 0f, 0f,
+            right, bottom, 1f, 0f,
+            left, top, 0f, 1f,
+            right, top, 1f, 1f,
+        )
+        stereoQuad.clear()
+        stereoQuad.put(verts)
+        stereoQuad.position(0)
+        GLES20.glVertexAttribPointer(
+            stereoAPosition, 2, GLES20.GL_FLOAT, false, 4 * 4, stereoQuad,
+        )
+        GLES20.glEnableVertexAttribArray(stereoAPosition)
+        stereoQuad.position(2)
+        GLES20.glVertexAttribPointer(
+            stereoATexCoord, 2, GLES20.GL_FLOAT, false, 4 * 4, stereoQuad,
+        )
+        GLES20.glEnableVertexAttribArray(stereoATexCoord)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
     /** Draw a [screenProgram] quad textured with an external-OES texture; [mvpMatrix] is set. */
@@ -4037,6 +4203,25 @@ class WorkspaceRenderer(
                 "void main() {\n" +
                 "    gl_FragColor = texture2D(uTexture, vTexCoord);\n" +
                 "}\n"
+
+        const val STEREO_VERTEX_SHADER = """
+            attribute vec2 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                vTexCoord = aTexCoord;
+            }
+        """
+
+        const val STEREO_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uTexture;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
 
         const val CURSOR_VERTEX_SHADER = """
             uniform vec2 uCenter;

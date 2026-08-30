@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
+import com.uxspace.glasses.GlassesDisplay
 import com.uxspace.glasses.HeadTracking
 
 /**
@@ -25,8 +26,14 @@ class WorkspacePresentation(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val view = WorkspaceSurfaceView(context)
+        val fullSbs = GlassesDisplay.isFullSbs(display)
+        val view = WorkspaceSurfaceView(context, stereoOutputEnabled = fullSbs)
         surfaceView = view
+        android.util.Log.i(
+            "UxSpace/Display",
+            "workspace output ${display.mode.physicalWidth}x${display.mode.physicalHeight} " +
+                "fullSbs=$fullSbs logical=${if (fullSbs) display.mode.physicalWidth / 2 else display.mode.physicalWidth}x${display.mode.physicalHeight}",
+        )
         setContentView(view)
         WorkspaceController.register(view.workspaceRenderer)
         // The screen-fill (render band) comes from the user's persisted setting, pushed into

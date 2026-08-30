@@ -14,11 +14,15 @@ import android.os.Looper
  * It hosts the same [WorkspaceRenderer] whether it lives in a `Presentation` on the glasses
  * or in the on-phone preview activity.
  */
-class WorkspaceSurfaceView(context: Context) : GLSurfaceView(context) {
+class WorkspaceSurfaceView(
+    context: Context,
+    stereoOutputEnabled: Boolean = false,
+) : GLSurfaceView(context) {
 
     val workspaceRenderer = WorkspaceRenderer(
         context = context,
         mainHandler = Handler(Looper.getMainLooper()),
+        stereoOutputEnabled = stereoOutputEnabled,
     )
 
     init {

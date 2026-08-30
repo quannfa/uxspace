@@ -345,6 +345,19 @@ object WorkspaceController {
         val resizeNWSE: Int,
     )
 
+    /** Final Full-SBS per-eye transform, matching XRDisplay V10 semantics. */
+    data class StereoCalibration(
+        val leftScale: Float = 1f,
+        val leftX: Float = 0f,
+        val leftY: Float = 0f,
+        val rightScale: Float = 1f,
+        val rightX: Float = 0f,
+        val rightY: Float = 0f,
+    )
+
+    @Volatile
+    private var stereoCalibrationState = StereoCalibration()
+
     @Volatile
     var cursorIcons: CursorIcons? = null
 
@@ -393,6 +406,7 @@ object WorkspaceController {
         clampLayoutStateToEnabled()
         renderer.setViewMode(viewMode)
         renderer.setScreenBand(screenBandState)
+        renderer.setStereoCalibration(stereoCalibrationState)
         renderer.applyLayout(effectiveLayout())
     }
 
@@ -916,6 +930,14 @@ object WorkspaceController {
 
     /** Current render band fraction — survives renderer teardown. */
     fun currentScreenBand(): Float = screenBandState
+
+    /** Update the final left/right Full-SBS eye transforms live. */
+    fun setStereoCalibration(calibration: StereoCalibration) {
+        stereoCalibrationState = calibration
+        renderer?.setStereoCalibration(calibration)
+    }
+
+    fun currentStereoCalibration(): StereoCalibration = stereoCalibrationState
 
     /**
      * Current workspace zoom in the active view mode. Returns 1.0 when no renderer is

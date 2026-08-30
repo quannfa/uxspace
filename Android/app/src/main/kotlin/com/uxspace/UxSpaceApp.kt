@@ -436,6 +436,16 @@ class UxSpaceApp : Application() {
         // render band so it's applied to the live renderer and re-applied on every reconnect
         // via WorkspaceController.register(). Replaces the old hardcoded 0.83 band.
         WorkspaceController.setScreenBand(WorkspaceSettings.screenFill())
+        WorkspaceController.setStereoCalibration(
+            WorkspaceController.StereoCalibration(
+                leftScale = WorkspaceSettings.gsWearLeftScale(),
+                leftX = WorkspaceSettings.gsWearLeftX(),
+                leftY = WorkspaceSettings.gsWearLeftY(),
+                rightScale = WorkspaceSettings.gsWearRightScale(),
+                rightX = WorkspaceSettings.gsWearRightX(),
+                rightY = WorkspaceSettings.gsWearRightY(),
+            ),
+        )
         WorkspaceController.maxWindowsPerSlot = WorkspaceSettings.maxWindowsPerSlot()
         WorkspaceController.snapZonesEnabled = WorkspaceSettings.snapZonesEnabled()
         WorkspaceController.resizeHandlesEnabled = WorkspaceSettings.resizeHandlesEnabled()

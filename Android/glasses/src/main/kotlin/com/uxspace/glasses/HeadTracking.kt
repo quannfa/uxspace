@@ -182,6 +182,15 @@ class HeadTracking(
 
     /** Runs on [worker]: the SDK lifecycle, then the capability-specific tracking path. */
     private fun startSdk(pid: Int, fd: Int) {
+        if (!NativeGlasses.isAvailable()) {
+            Log.i(TAG, "VITURE native SDK not bundled — head tracking disabled for this build")
+            synchronized(lifecycleLock) {
+                started = false
+                runCatching { connection?.close() }
+                connection = null
+            }
+            return
+        }
         Log.i(TAG, "libglasses ${runCatching { NativeGlasses.getVersion() }.getOrDefault("?")}")
         if (!NativeGlasses.create(pid, fd)) {
             Log.e(TAG, "NativeGlasses.create failed")

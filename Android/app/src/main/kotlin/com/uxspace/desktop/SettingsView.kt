@@ -650,6 +650,30 @@ class SettingsView(context: Context) : LinearLayout(context) {
         renderScreenFill(WorkspaceSettings.screenFill())
         addView(spacer(dp(14)))
 
+        addView(sectionLabel("GS WEAR Full-SBS calibration"))
+        addView(
+            TextView(context).apply {
+                text = "Applied only on ~3840×1080 Full-SBS glasses. Offsets are per-eye pixels; " +
+                    "positive X moves right and positive Y moves down."
+                textSize = 11f
+                setTextColor(LABEL_COLOR)
+            },
+        )
+        addView(spacer(dp(6)))
+        addView(tunedSliderRow("Left scale", 0.80f, 1.20f, WorkspaceSettings.gsWearLeftScale(),
+            { "${(it * 100).toInt()}%" }) { WorkspaceSettings.setGsWearLeftScale(it) })
+        addView(tunedSliderRow("Left X", -240f, 240f, WorkspaceSettings.gsWearLeftX(),
+            { "${it.toInt()} px" }) { WorkspaceSettings.setGsWearLeftX(it) })
+        addView(tunedSliderRow("Left Y", -240f, 240f, WorkspaceSettings.gsWearLeftY(),
+            { "${it.toInt()} px" }) { WorkspaceSettings.setGsWearLeftY(it) })
+        addView(tunedSliderRow("Right scale", 0.80f, 1.20f, WorkspaceSettings.gsWearRightScale(),
+            { "${(it * 100).toInt()}%" }) { WorkspaceSettings.setGsWearRightScale(it) })
+        addView(tunedSliderRow("Right X", -240f, 240f, WorkspaceSettings.gsWearRightX(),
+            { "${it.toInt()} px" }) { WorkspaceSettings.setGsWearRightX(it) })
+        addView(tunedSliderRow("Right Y", -240f, 240f, WorkspaceSettings.gsWearRightY(),
+            { "${it.toInt()} px" }) { WorkspaceSettings.setGsWearRightY(it) })
+        addView(spacer(dp(14)))
+
         addView(sectionLabel("Behaviour"))
         addView(
             backedToggleRow(

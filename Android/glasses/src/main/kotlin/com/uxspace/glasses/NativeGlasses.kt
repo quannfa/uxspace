@@ -12,9 +12,12 @@ package com.uxspace.glasses
  */
 object NativeGlasses {
 
-    init {
+    private val loaded: Boolean = runCatching {
         System.loadLibrary("glasses_bridge")
-    }
+    }.isSuccess
+
+    /** False in vendor-agnostic builds where the proprietary VITURE SDK is absent. */
+    fun isAvailable(): Boolean = loaded
 
     /** Version string of the bundled `libglasses.so`. */
     external fun getVersion(): String

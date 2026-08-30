@@ -27,6 +27,12 @@ object WorkspaceSettings {
     private const val KEY_AUTO_RECENTER_ON_UNLOCK = "auto_recenter_on_unlock"
     private const val KEY_CARINA_6DOF = "carina_6dof"
     private const val KEY_SCREEN_FILL = "screen_fill"
+    private const val KEY_GSWEAR_LEFT_SCALE = "gswear_left_scale"
+    private const val KEY_GSWEAR_LEFT_X = "gswear_left_x"
+    private const val KEY_GSWEAR_LEFT_Y = "gswear_left_y"
+    private const val KEY_GSWEAR_RIGHT_SCALE = "gswear_right_scale"
+    private const val KEY_GSWEAR_RIGHT_X = "gswear_right_x"
+    private const val KEY_GSWEAR_RIGHT_Y = "gswear_right_y"
 
     /** Default screen fill — 100%, i.e. the workspace fills the full glasses display. */
     const val DEFAULT_SCREEN_FILL = 1.0f
@@ -201,6 +207,20 @@ object WorkspaceSettings {
 
     fun setScreenFill(value: Float) = putFloat(KEY_SCREEN_FILL, value.coerceIn(0.5f, 1.0f))
 
+    /** Full-SBS final per-eye calibration. Scale is unit multiplier; offsets are eye pixels. */
+    fun gsWearLeftScale(): Float = getFloat(KEY_GSWEAR_LEFT_SCALE, 1f).coerceIn(0.5f, 1.5f)
+    fun setGsWearLeftScale(v: Float) = putFloat(KEY_GSWEAR_LEFT_SCALE, v.coerceIn(0.5f, 1.5f))
+    fun gsWearLeftX(): Float = getFloat(KEY_GSWEAR_LEFT_X, 0f).coerceIn(-400f, 400f)
+    fun setGsWearLeftX(v: Float) = putFloat(KEY_GSWEAR_LEFT_X, v.coerceIn(-400f, 400f))
+    fun gsWearLeftY(): Float = getFloat(KEY_GSWEAR_LEFT_Y, 0f).coerceIn(-400f, 400f)
+    fun setGsWearLeftY(v: Float) = putFloat(KEY_GSWEAR_LEFT_Y, v.coerceIn(-400f, 400f))
+    fun gsWearRightScale(): Float = getFloat(KEY_GSWEAR_RIGHT_SCALE, 1f).coerceIn(0.5f, 1.5f)
+    fun setGsWearRightScale(v: Float) = putFloat(KEY_GSWEAR_RIGHT_SCALE, v.coerceIn(0.5f, 1.5f))
+    fun gsWearRightX(): Float = getFloat(KEY_GSWEAR_RIGHT_X, 0f).coerceIn(-400f, 400f)
+    fun setGsWearRightX(v: Float) = putFloat(KEY_GSWEAR_RIGHT_X, v.coerceIn(-400f, 400f))
+    fun gsWearRightY(): Float = getFloat(KEY_GSWEAR_RIGHT_Y, 0f).coerceIn(-400f, 400f)
+    fun setGsWearRightY(v: Float) = putFloat(KEY_GSWEAR_RIGHT_Y, v.coerceIn(-400f, 400f))
+
     // Windows
     fun maxWindowsPerSlot(): Int =
         if (::prefs.isInitialized) prefs.getInt(KEY_MAX_WINDOWS_PER_SLOT, DEFAULT_MAX_WINDOWS_PER_SLOT)
@@ -275,6 +295,9 @@ object WorkspaceSettings {
         prefs.edit().clear().apply()
         listeners.forEach { runCatching { it() } }
     }
+
+    private fun getFloat(key: String, fallback: Float): Float =
+        if (::prefs.isInitialized) prefs.getFloat(key, fallback) else fallback
 
     private fun putFloat(key: String, v: Float) {
         if (!::prefs.isInitialized) return
