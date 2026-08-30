@@ -91,11 +91,36 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
             val id = display.display.displayId
             synchronized(virtualDisplays) { virtualDisplays[id] = display }
             Log.i(TAG, "trusted virtual display created id=$id ${width}x$height '$name'")
+            // Per-app displays are deliberately landscape workspaces. Phone-oriented apps
+            // frequently declare SCREEN_ORIENTATION_PORTRAIT; without a display-level
+            // override WindowManager letterboxes/rotates them into portrait even though the
+            // VirtualDisplay itself is wider than tall. Apply these settings ONLY to bare
+            // app displays so phone Display 0 and UxSpace's own slot/desktop displays keep
+            // their normal orientation policy.
+            if (name.startsWith("uxspace-app-") && width >= height) {
+                configureLandscapeAppDisplay(id)
+            }
             id
         } catch (e: Exception) {
             Log.e(TAG, "createVirtualDisplay failed", e)
             -1
         }
+    }
+
+    /**
+     * Force a bare app VirtualDisplay to stay landscape and ignore the launched phone
+     * app's portrait-only orientation request. These are per-display WindowManager shell
+     * settings; destroying the VirtualDisplay destroys the target display with them.
+     */
+    private fun configureLandscapeAppDisplay(displayId: Int) {
+        val d = displayId.toString()
+        val rotationOk = run("wm", "user-rotation", "-d", d, "lock", "0")
+        val fixedOk = run("wm", "fixed-to-user-rotation", "-d", d, "enabled")
+        val ignoreOk = run("wm", "set-ignore-orientation-request", "-d", d, "true")
+        Log.i(
+            TAG,
+            "landscape app display=$displayId rotation=$rotationOk fixed=$fixedOk ignoreRequest=$ignoreOk",
+        )
     }
 
     override fun releaseVirtualDisplay(displayId: Int) {

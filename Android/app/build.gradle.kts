@@ -11,8 +11,8 @@ android {
         applicationId = "com.uxspace"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.0-gswear.1"
+        versionCode = 6
+        versionName = "0.1.0-gswear.2"
 
         // Cloudflare Access service-token headers for the in-app self-updater to reach the
         // gated dist server (https://dist.darkclad.org/uxspace/). Injected at build time by
