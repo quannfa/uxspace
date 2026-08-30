@@ -11,8 +11,8 @@ android {
         applicationId = "com.uxspace"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1"
+        versionCode = 5
+        versionName = "0.1.0-gswear.1"
 
         // Cloudflare Access service-token headers for the in-app self-updater to reach the
         // gated dist server (https://dist.darkclad.org/uxspace/). Injected at build time by
@@ -32,8 +32,29 @@ android {
         buildConfig = true
     }
 
+    val releaseKeystorePath = System.getenv("UXSPACE_KEYSTORE_PATH")
+    val releaseKeystorePassword = System.getenv("UXSPACE_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = System.getenv("UXSPACE_KEY_ALIAS")
+    val releaseKeyPassword = System.getenv("UXSPACE_KEY_PASSWORD")
+
+    signingConfigs {
+        if (!releaseKeystorePath.isNullOrBlank() &&
+            !releaseKeystorePassword.isNullOrBlank() &&
+            !releaseKeyAlias.isNullOrBlank() &&
+            !releaseKeyPassword.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
